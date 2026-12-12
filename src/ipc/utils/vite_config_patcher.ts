@@ -172,9 +172,15 @@ function insertNitroImport(ast: any): void {
   program.body.splice(lastImportIdx + 1, 0, importDecl);
 }
 
-export async function addNitroToViteConfig(
+/**
+ * Computes the Nitro patch for the app's Vite config without writing it, so
+ * callers can reject an unpatchable config before changing anything else.
+ * Throws `ViteConfigPatchError` when the config cannot be patched safely.
+ * `next` is null when the config already uses the Nitro plugin.
+ */
+export async function planNitroViteConfigPatch(
   appPath: string,
-): Promise<ViteConfigBackup> {
+): Promise<{ filePath: string; original: string; next: string | null }> {
   const filePath = await findViteConfig(appPath);
   const original = await fs.readFile(filePath, "utf8");
 
@@ -219,7 +225,7 @@ export async function addNitroToViteConfig(
     bindingState.kind === "fromNitroVite" &&
     pluginsArrayContainsNitroCall(pluginsArr)
   ) {
-    return { filePath, backup: original, wasPatched: false };
+    return { filePath, original, next: null };
   }
 
   if (bindingState.kind === "none") {
@@ -232,7 +238,16 @@ export async function addNitroToViteConfig(
     );
   }
 
-  const next = recast.print(ast).code;
+  return { filePath, original, next: recast.print(ast).code };
+}
+
+export async function addNitroToViteConfig(
+  appPath: string,
+): Promise<ViteConfigBackup> {
+  const { filePath, original, next } = await planNitroViteConfigPatch(appPath);
+  if (next === null) {
+    return { filePath, backup: original, wasPatched: false };
+  }
   await fs.writeFile(filePath, next, "utf8");
   return { filePath, backup: original, wasPatched: true };
 }

@@ -76,6 +76,8 @@ export interface CommandExecutionOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /** Shown in error messages instead of the full command line. */
+  displayCommand?: string;
 }
 
 export interface CommandExecutionResult {
@@ -1125,6 +1127,8 @@ export async function runCommand(
   args: string[],
   options: CommandExecutionOptions = {},
 ): Promise<CommandExecutionResult> {
+  const displayCommand =
+    options.displayCommand ?? buildCommandDisplay(command, args);
   try {
     const invocation = buildPtyInvocation(command, args);
     const { output } = await runPtyCommand(
@@ -1132,7 +1136,7 @@ export async function runCommand(
       invocation.args,
       {
         cwd: options.cwd,
-        displayCommand: buildCommandDisplay(command, args),
+        displayCommand,
         env: options.env,
         timeoutMs: options.timeoutMs,
         // Forward the verbatim flag so node-pty doesn't re-escape the cmd-quoted
@@ -1156,7 +1160,7 @@ export async function runCommand(
 
     const message = error instanceof Error ? error.message : String(error);
     throw new CommandExecutionError({
-      message: `Failed to run command '${buildCommandDisplay(command, args)}': ${message}`,
+      message: `Failed to run command '${displayCommand}': ${message}`,
     });
   }
 }

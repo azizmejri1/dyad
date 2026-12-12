@@ -73,7 +73,10 @@ export const enableNitroTool: ToolDefinition<
           workspaceResources: ["repository-worktree"],
           refuseWhenRecording: "enable Nitro",
         },
-        () => ensureNitroOnViteApp(ctx.appPath),
+        () =>
+          ensureNitroOnViteApp(ctx.appPath, {
+            runtimeAppId: ctx.runtimeAppId ?? ctx.appId,
+          }),
       );
       for (const warningMessage of result.warningMessages) {
         ctx.onWarningMessage?.(warningMessage);

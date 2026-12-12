@@ -1,18 +1,42 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ADD_DEPENDENCY_INSTALL_TIMEOUT_MS,
   CommandExecutionError,
   PNPM_INSTALL_POLICY_ARGS,
   SOCKET_FIREWALL_WARNING_MESSAGE,
 } from "@/ipc/utils/socket_firewall";
-import { DyadErrorKind } from "@/errors/dyad_error";
+import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
+import {
+  getDockerAppEnvironmentArgs,
+  getDockerExecutable,
+} from "@/ipc/utils/docker_app_environment";
+import {
+  DOCKER_SOCKET_FIREWALL_WARNING_MESSAGE,
+  DOCKER_UNAVAILABLE_FOR_DEPENDENCIES_MESSAGE,
+} from "@/ipc/utils/package_manager_execution";
 import {
   executeAddDependency,
   ExecuteAddDependencyError,
+  installPackages,
 } from "./executeAddDependency";
+
+// Verbatim pnpm 11 output for a host `pnpm add` against node_modules that a
+// Docker container installed (store paths shortened).
+const PNPM_UNEXPECTED_STORE_OUTPUT = [
+  "[ERR_PNPM_UNEXPECTED_STORE] Unexpected store location",
+  "",
+  'The dependencies at "/Users/me/app/node_modules" are currently linked from the store at "/app/node_modules/.pnpm-store/v11".',
+  "",
+  'pnpm now wants to use the store at "/Users/me/Library/pnpm/store/v11" to link dependencies.',
+  "",
+  'If you want to use the new store location, reinstall your dependencies with "pnpm install".',
+  "",
+  'You may change the global store location by running "pnpm config set store-dir <dir> --global".',
+  "(This error may happen if the node_modules was installed with a different major version of pnpm)",
+].join("\n");
 
 const {
   commitPnpmAllowBuildsConfigIfChangedMock,
@@ -24,7 +48,15 @@ const {
   readEffectiveSettingsMock,
   dbUpdateSetMock,
   dbUpdateWhereMock,
+  ensureDockerDaemonAvailableMock,
+  dockerAppImageExistsMock,
+  buildDockerAppImageMock,
+  removeDockerContainerMock,
 } = vi.hoisted(() => ({
+  ensureDockerDaemonAvailableMock: vi.fn(),
+  dockerAppImageExistsMock: vi.fn(),
+  buildDockerAppImageMock: vi.fn(),
+  removeDockerContainerMock: vi.fn(),
   commitPnpmAllowBuildsConfigIfChangedMock: vi.fn(),
   ensureSocketFirewallInstalledMock: vi.fn(),
   getPnpmMinimumReleaseAgeSupportMock: vi.fn(),
@@ -67,6 +99,27 @@ vi.mock("@/ipc/utils/socket_firewall", async () => {
   };
 });
 
+// The Docker command runner is real, so its `docker run` arguments reach the
+// mocked runCommand; only daemon/image probes and cleanup are stubbed.
+vi.mock("@/ipc/utils/docker_app_environment", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/ipc/utils/docker_app_environment")>();
+  return {
+    ...actual,
+    ensureDockerDaemonAvailable: ensureDockerDaemonAvailableMock,
+    dockerAppImageExists: dockerAppImageExistsMock,
+    buildDockerAppImage: buildDockerAppImageMock,
+    createDockerAppCommandRunner: (
+      options: Parameters<typeof actual.createDockerAppCommandRunner>[0],
+    ) =>
+      actual.createDockerAppCommandRunner({
+        hostUser: null,
+        removeContainer: removeDockerContainerMock,
+        ...options,
+      }),
+  };
+});
+
 vi.mock("@/ipc/utils/pnpm_denied_builds", () => ({
   resolvePnpmIgnoredBuilds: resolvePnpmIgnoredBuildsMock,
   recordAndReportDeniedPnpmBuilds: recordAndReportDeniedPnpmBuildsMock,
@@ -94,6 +147,10 @@ describe("executeAddDependency", () => {
     readEffectiveSettingsMock.mockResolvedValue({
       blockUnsafeNpmPackages: true,
     });
+    ensureDockerDaemonAvailableMock.mockResolvedValue(undefined);
+    dockerAppImageExistsMock.mockResolvedValue(true);
+    buildDockerAppImageMock.mockResolvedValue(undefined);
+    removeDockerContainerMock.mockResolvedValue(undefined);
   });
 
   it("preserves the firewall warning when package installation later fails", async () => {
@@ -113,6 +170,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       });
     } catch (error) {
       caughtError = error;
@@ -151,6 +209,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       });
     } catch (error) {
       caughtError = error;
@@ -193,6 +252,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displayDetails:
@@ -226,6 +286,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displayDetails: "Command 'pnpm add react' was terminated by signal 15",
@@ -261,6 +322,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displaySummary: "npm ERR! ERESOLVE unable to resolve dependency tree",
@@ -293,6 +355,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displaySummary:
@@ -323,6 +386,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="axois"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displaySummary:
@@ -354,6 +418,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toMatchObject({
       displaySummary: "Socket Firewall timed out",
@@ -389,6 +454,7 @@ describe("executeAddDependency", () => {
         content: '<dyad-add-dependency packages="react"></dyad-add-dependency>',
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(runCommandMock).toHaveBeenCalledWith(
@@ -446,6 +512,7 @@ describe("executeAddDependency", () => {
         content: '<dyad-add-dependency packages="react"></dyad-add-dependency>',
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(runCommandMock).toHaveBeenCalledWith(
@@ -490,6 +557,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath,
+        runtimeAppId: 1,
       });
 
       expect(runCommandMock).toHaveBeenCalledWith(
@@ -539,6 +607,7 @@ describe("executeAddDependency", () => {
             '<dyad-add-dependency packages="react"></dyad-add-dependency>',
         } as any,
         appPath,
+        runtimeAppId: 1,
       });
 
       expect(result).toMatchObject({
@@ -587,6 +656,7 @@ describe("executeAddDependency", () => {
           content: `<dyad-add-dependency packages="${packages.join(" ")}"></dyad-add-dependency>`,
         } as any,
         appPath,
+        runtimeAppId: 1,
       });
 
       expect(runCommandMock).toHaveBeenNthCalledWith(
@@ -650,6 +720,7 @@ describe("executeAddDependency", () => {
               '<dyad-add-dependency packages="vite zod@999.0.0"></dyad-add-dependency>',
           } as any,
           appPath,
+          runtimeAppId: 1,
         });
       } catch (error) {
         caughtError = error;
@@ -684,6 +755,7 @@ describe("executeAddDependency", () => {
               '<dyad-add-dependency packages="react"></dyad-add-dependency>',
           } as any,
           appPath,
+          runtimeAppId: 1,
         });
       } catch (error) {
         caughtError = error;
@@ -726,6 +798,7 @@ describe("executeAddDependency", () => {
         content: `<dyad-add-dependency packages="${packageSpec}"></dyad-add-dependency>`,
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(runCommandMock).toHaveBeenCalledOnce();
@@ -757,6 +830,7 @@ describe("executeAddDependency", () => {
           content: `<dyad-add-dependency packages="${packages.join(" ")}"></dyad-add-dependency>`,
         } as any,
         appPath: "/tmp/app",
+        runtimeAppId: 1,
       }),
     ).rejects.toBeInstanceOf(ExecuteAddDependencyError);
 
@@ -781,6 +855,7 @@ describe("executeAddDependency", () => {
           '<dyad-add-dependency packages="react-safe"></dyad-add-dependency>',
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(dbUpdateSetMock).toHaveBeenCalledWith({
@@ -806,6 +881,7 @@ describe("executeAddDependency", () => {
           '<dyad-add-dependency packages="  react@latest   @scope/pkg@^2.0.0  "></dyad-add-dependency>',
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(dbUpdateSetMock).toHaveBeenCalledWith({
@@ -837,6 +913,7 @@ describe("executeAddDependency", () => {
           '<dyad-add-dependency packages="core-js"></dyad-add-dependency>',
       } as any,
       appPath: "/tmp/app",
+      runtimeAppId: 1,
     });
 
     expect(result.installResults).toContain("installed via pnpm");
@@ -854,6 +931,276 @@ describe("executeAddDependency", () => {
       content: expect.stringContaining(
         "Note: build scripts for core-js were not run",
       ),
+    });
+  });
+
+  it("summarizes a pnpm failure by its error headline, not its trailing hint", async () => {
+    ensureSocketFirewallInstalledMock.mockResolvedValue({ available: true });
+    runCommandMock.mockRejectedValueOnce(
+      new CommandExecutionError({
+        message: "Command 'pnpm add nitro jiti' exited with code 1",
+        stdout: PNPM_UNEXPECTED_STORE_OUTPUT,
+        exitCode: 1,
+      }),
+    );
+
+    const error = await installPackages({
+      packages: ["nitro", "jiti"],
+      appPath: "/tmp/app",
+      runtimeAppId: 1,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ExecuteAddDependencyError);
+    expect((error as ExecuteAddDependencyError).displaySummary).toBe(
+      "[ERR_PNPM_UNEXPECTED_STORE] Unexpected store location",
+    );
+    // The full explanation, hint included, stays in the details.
+    expect((error as ExecuteAddDependencyError).displayDetails).toContain(
+      "currently linked from the store",
+    );
+  });
+
+  it.each([undefined, "host", "cloud"] as const)(
+    "keeps installing on the host for the %s runtime",
+    async (runtimeMode2) => {
+      readEffectiveSettingsMock.mockResolvedValue({
+        blockUnsafeNpmPackages: true,
+        runtimeMode2,
+      });
+      ensureSocketFirewallInstalledMock.mockResolvedValue({ available: true });
+      runCommandMock.mockResolvedValueOnce({ stdout: "ok", stderr: "" });
+
+      await installPackages({
+        packages: ["react"],
+        appPath: "/tmp/app",
+        runtimeAppId: 1,
+      });
+
+      expect(ensureDockerDaemonAvailableMock).not.toHaveBeenCalled();
+      expect(ensureSocketFirewallInstalledMock).toHaveBeenCalled();
+      expect(runCommandMock).toHaveBeenCalledWith(
+        "npx",
+        expect.arrayContaining(["sfw@2.0.4", "add", "react"]),
+        expect.objectContaining({
+          cwd: "/tmp/app",
+          timeoutMs: ADD_DEPENDENCY_INSTALL_TIMEOUT_MS,
+        }),
+      );
+    },
+  );
+
+  describe("in the Docker runtime", () => {
+    let appPath: string;
+
+    beforeEach(async () => {
+      appPath = await mkdtemp(path.join(os.tmpdir(), "dyad-add-dep-docker-"));
+      await writeFile(
+        path.join(appPath, "package.json"),
+        JSON.stringify({ name: "app", dependencies: { zod: "^3.0.0" } }),
+      );
+      await writeFile(
+        path.join(appPath, "pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+      );
+      readEffectiveSettingsMock.mockResolvedValue({
+        blockUnsafeNpmPackages: true,
+        runtimeMode2: "docker",
+      });
+    });
+
+    afterEach(async () => {
+      await rm(appPath, { recursive: true, force: true });
+    });
+
+    function dockerCall(index: number) {
+      const [command, args, options] = runCommandMock.mock.calls[index] as [
+        string,
+        string[],
+        Record<string, unknown>,
+      ];
+      const imageIndex = args.indexOf("dyad-app-42");
+      return {
+        command,
+        args,
+        options,
+        containerName: args[3],
+        commandInContainer: args.slice(imageIndex + 1),
+      };
+    }
+
+    it("installs in a one-off container of the app's runtime, not on the host", async () => {
+      runCommandMock.mockResolvedValueOnce({
+        stdout: "+ nitro 3.0.0",
+        stderr: "",
+      });
+
+      const result = await installPackages({
+        packages: ["nitro"],
+        appPath,
+        runtimeAppId: 42,
+      });
+
+      expect(ensureDockerDaemonAvailableMock).toHaveBeenCalledWith(
+        DOCKER_UNAVAILABLE_FOR_DEPENDENCIES_MESSAGE,
+      );
+      expect(runCommandMock).toHaveBeenCalledTimes(1);
+      const call = dockerCall(0);
+      expect(call.command).toBe(getDockerExecutable());
+      expect(call.args.slice(0, 3)).toEqual(["run", "--rm", "--name"]);
+      expect(call.containerName).toMatch(/^dyad-app-42-deps-/);
+      // Same mounts, store volume, and workdir as the preview container, so
+      // pnpm computes the store it recorded in node_modules/.modules.yaml.
+      expect(call.args.slice(4, 12)).toEqual(
+        getDockerAppEnvironmentArgs(appPath, 42),
+      );
+      expect(call.commandInContainer).toEqual([
+        "pnpm",
+        ...PNPM_INSTALL_POLICY_ARGS,
+        "add",
+        "--ignore-workspace-root-check",
+        "nitro",
+      ]);
+      expect(call.options).toEqual({
+        timeoutMs: ADD_DEPENDENCY_INSTALL_TIMEOUT_MS,
+        displayCommand: expect.stringContaining("add"),
+      });
+      // pnpm in the image is probed through the container, never the host's.
+      expect(getPnpmMinimumReleaseAgeSupportMock).toHaveBeenCalledWith(
+        expect.any(Function),
+      );
+      expect(ensureSocketFirewallInstalledMock).not.toHaveBeenCalled();
+      // The build-script and release-age policy file is still maintained.
+      expect(commitPnpmAllowBuildsConfigIfChangedMock).toHaveBeenCalledWith(
+        appPath,
+      );
+      expect(buildDockerAppImageMock).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        installResults: "+ nitro 3.0.0",
+        warningMessages: [DOCKER_SOCKET_FIREWALL_WARNING_MESSAGE],
+      });
+    });
+
+    it("installs without a running preview container, building the image if needed", async () => {
+      dockerAppImageExistsMock.mockResolvedValue(false);
+      runCommandMock.mockResolvedValueOnce({ stdout: "ok", stderr: "" });
+
+      await installPackages({
+        packages: ["nitro"],
+        appPath,
+        runtimeAppId: 42,
+      });
+
+      expect(buildDockerAppImageMock).toHaveBeenCalledWith({
+        appPath,
+        appId: 42,
+      });
+      expect(dockerCall(0).args[0]).toBe("run");
+      expect(dockerCall(0).commandInContainer.slice(-2)).toEqual([
+        "--ignore-workspace-root-check",
+        "nitro",
+      ]);
+    });
+
+    it("refuses to fall back to the host when Docker is unavailable", async () => {
+      ensureDockerDaemonAvailableMock.mockImplementation(
+        async (message: string) => {
+          throw new DyadError(message, DyadErrorKind.Precondition);
+        },
+      );
+
+      const error = await installPackages({
+        packages: ["nitro"],
+        appPath,
+        runtimeAppId: 42,
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ExecuteAddDependencyError);
+      expect(error).toMatchObject({
+        message: DOCKER_UNAVAILABLE_FOR_DEPENDENCIES_MESSAGE,
+        displaySummary: DOCKER_UNAVAILABLE_FOR_DEPENDENCIES_MESSAGE,
+        completedPackages: [],
+        originalError: expect.objectContaining({
+          kind: DyadErrorKind.Precondition,
+        }),
+      });
+      expect(runCommandMock).not.toHaveBeenCalled();
+      expect(ensureSocketFirewallInstalledMock).not.toHaveBeenCalled();
+      expect(getPnpmMinimumReleaseAgeSupportMock).not.toHaveBeenCalled();
+      expect(commitPnpmAllowBuildsConfigIfChangedMock).not.toHaveBeenCalled();
+    });
+
+    it("removes the container and reports pnpm's error when the install fails", async () => {
+      runCommandMock.mockRejectedValueOnce(
+        new CommandExecutionError({
+          message:
+            "Command 'docker run dyad-app-42 pnpm add' exited with code 1",
+          stdout: PNPM_UNEXPECTED_STORE_OUTPUT,
+          exitCode: 1,
+        }),
+      );
+
+      const error = await installPackages({
+        packages: ["nitro"],
+        appPath,
+        runtimeAppId: 42,
+      }).catch((caught: unknown) => caught);
+
+      expect(removeDockerContainerMock).toHaveBeenCalledWith(
+        dockerCall(0).containerName,
+      );
+      expect(error).toBeInstanceOf(ExecuteAddDependencyError);
+      expect((error as ExecuteAddDependencyError).displaySummary).toBe(
+        "[ERR_PNPM_UNEXPECTED_STORE] Unexpected store location",
+      );
+      expect((error as ExecuteAddDependencyError).warningMessages).toEqual([
+        DOCKER_SOCKET_FIREWALL_WARNING_MESSAGE,
+      ]);
+    });
+
+    it("updates existing dependencies and rebuilds allowed builds inside the container", async () => {
+      commitPnpmAllowBuildsConfigIfChangedMock.mockResolvedValue({
+        promotedPackages: ["esbuild"],
+      });
+      runCommandMock
+        .mockResolvedValueOnce({ stdout: "updated zod", stderr: "" })
+        .mockResolvedValueOnce({ stdout: "rebuilt", stderr: "" });
+
+      await installPackages({
+        packages: ["zod"],
+        appPath,
+        runtimeAppId: 42,
+      });
+
+      expect(runCommandMock).toHaveBeenCalledTimes(2);
+      expect(dockerCall(0).commandInContainer).toEqual([
+        "pnpm",
+        ...PNPM_INSTALL_POLICY_ARGS,
+        "update",
+        "zod",
+      ]);
+      // Native build scripts must run for the container's platform.
+      expect(dockerCall(1).command).toBe(getDockerExecutable());
+      expect(dockerCall(1).commandInContainer).toEqual([
+        "pnpm",
+        "rebuild",
+        "esbuild",
+      ]);
+    });
+
+    it("omits the firewall warning when the user disabled the firewall", async () => {
+      readEffectiveSettingsMock.mockResolvedValue({
+        blockUnsafeNpmPackages: false,
+        runtimeMode2: "docker",
+      });
+      runCommandMock.mockResolvedValueOnce({ stdout: "ok", stderr: "" });
+
+      const result = await installPackages({
+        packages: ["nitro"],
+        appPath,
+        runtimeAppId: 42,
+      });
+
+      expect(result.warningMessages).toEqual([]);
     });
   });
 });

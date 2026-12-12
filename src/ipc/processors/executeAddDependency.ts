@@ -11,12 +11,12 @@ import {
   buildAddDependencyCommand,
   buildUpdateDependencyCommand,
   commitPnpmAllowBuildsConfigIfChanged,
-  ensureSocketFirewallInstalled,
   getCommandExecutionDisplayDetails,
-  getPackageManagerCommandEnv,
-  getPnpmMinimumReleaseAgeSupport,
-  runCommand,
 } from "@/ipc/utils/socket_firewall";
+import {
+  resolvePackageManagerExecution,
+  type PackageManagerExecution,
+} from "@/ipc/utils/package_manager_execution";
 import {
   recordAndReportDeniedPnpmBuilds,
   resolvePnpmIgnoredBuilds,
@@ -239,8 +239,39 @@ function getFilteredDisplayDetails(value: string): string | undefined {
   return lines.join("\n");
 }
 
+// pnpm's error headline, e.g. "[ERR_PNPM_UNEXPECTED_STORE] Unexpected store
+// location" (pnpm 11+) or " ERR_PNPM_UNEXPECTED_STORE  Unexpected store
+// location" (earlier). The lines after it are explanation and generic hints,
+// such as "(This error may happen if the node_modules was installed with a
+// different major version of pnpm)", which must not become the summary.
+const PNPM_ERROR_HEADLINE_PATTERN = /\bERR_PNPM_[A-Z0-9_]+\b/;
+// A firewall or policy block is the diagnosis even when the package manager
+// then reports the failed fetch it caused.
+const BLOCKED_PATTERN = /\bblocked\b/i;
+
+function findLastLine(
+  lines: string[],
+  predicate: (line: string) => boolean,
+): string | undefined {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (predicate(lines[index])) {
+      return lines[index];
+    }
+  }
+  return undefined;
+}
+
 function getDisplaySummary(value: string): string | undefined {
   const lines = getDisplayLines(value);
+
+  const prioritizedLine =
+    findLastLine(
+      lines,
+      (line) => !isDisplaySummaryNoise(line) && BLOCKED_PATTERN.test(line),
+    ) ?? findLastLine(lines, (line) => PNPM_ERROR_HEADLINE_PATTERN.test(line));
+  if (prioritizedLine) {
+    return prioritizedLine;
+  }
 
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index];
@@ -304,22 +335,17 @@ export class ExecuteAddDependencyError extends Error {
 
 async function runAddDependencyCommand(
   command: { command: string; args: string[] },
-  appPath: string,
+  execution: PackageManagerExecution,
 ): Promise<{
   succeeded: boolean;
   installResults: string;
   lastError: unknown;
 }> {
   try {
-    const options = {
-      cwd: appPath,
-      env: getPackageManagerCommandEnv(),
-      timeoutMs: ADD_DEPENDENCY_INSTALL_TIMEOUT_MS,
-    };
-    const { stdout, stderr } = await runCommand(
+    const { stdout, stderr } = await execution.run(
       command.command,
       command.args,
-      options,
+      { timeoutMs: ADD_DEPENDENCY_INSTALL_TIMEOUT_MS },
     );
     return {
       succeeded: true,
@@ -345,7 +371,7 @@ function formatDeniedBuildsNote(packageNames: string[]): string {
 }
 
 async function rebuildPromotedPnpmBuilds(
-  appPath: string,
+  execution: PackageManagerExecution,
   packageNames: string[],
 ): Promise<void> {
   if (packageNames.length === 0) {
@@ -353,9 +379,7 @@ async function rebuildPromotedPnpmBuilds(
   }
 
   try {
-    await runCommand("pnpm", ["rebuild", ...packageNames], {
-      cwd: appPath,
-      env: getPackageManagerCommandEnv(),
+    await execution.run("pnpm", ["rebuild", ...packageNames], {
       timeoutMs: ADD_DEPENDENCY_INSTALL_TIMEOUT_MS,
     });
   } catch {
@@ -363,13 +387,21 @@ async function rebuildPromotedPnpmBuilds(
   }
 }
 
+/**
+ * Installs or updates packages in the app at `appPath`, in the same
+ * environment the app's runtime installs its dependencies in (the host, or
+ * the app's Docker container). `runtimeAppId` identifies that runtime: the
+ * app id, or an isolated chat workspace's runtime id.
+ */
 export async function installPackages({
   packages,
   appPath,
+  runtimeAppId,
   dev = false,
 }: {
   packages: string[];
   appPath: string;
+  runtimeAppId: number;
   dev?: boolean;
 }): Promise<ExecuteAddDependencyResult> {
   let parsedSpecs: ParsedPackageSpec[];
@@ -403,9 +435,20 @@ export async function installPackages({
   const settings = await readEffectiveSettings();
   const warningMessages: string[] = [];
 
+  let execution: PackageManagerExecution;
+  try {
+    execution = await resolvePackageManagerExecution({
+      appPath,
+      runtimeAppId,
+      runtimeMode: settings.runtimeMode2,
+    });
+  } catch (error) {
+    throw new ExecuteAddDependencyError({ error, warningMessages });
+  }
+
   let useSocketFirewall = settings.blockUnsafeNpmPackages !== false;
   if (useSocketFirewall) {
-    const socketFirewall = await ensureSocketFirewallInstalled();
+    const socketFirewall = await execution.checkSocketFirewall();
     if (!socketFirewall.available) {
       useSocketFirewall = false;
       if (socketFirewall.warningMessage) {
@@ -414,15 +457,17 @@ export async function installPackages({
     }
   }
 
-  const pnpmSupport = await getPnpmMinimumReleaseAgeSupport();
+  const pnpmSupport = await execution.getPnpmSupport();
   // Choose from the app's own signals (packageManager field, lockfiles,
   // node_modules shape) so add-dependency and the run command agree on the
   // package manager — a pnpm add against an npm-shaped app would purge its
-  // node_modules and write a lockfile the run command ignores.
+  // node_modules and write a lockfile the run command ignores. The Docker
+  // runtime image ships pnpm and its run command always uses it, so a failed
+  // probe there must not switch a pnpm app to npm.
   const signal = getPackageManagerSignal(appPath);
   const packageManager = choosePackageManagerFromSignal({
     signal,
-    pnpmAvailable: pnpmSupport.available,
+    pnpmAvailable: pnpmSupport.available || execution.runtime === "docker",
   });
   if (
     signalPrefersPnpm(signal) &&
@@ -446,6 +491,7 @@ export async function installPackages({
               packageManager,
               useSocketFirewall,
               { dev },
+              execution.platform,
             ),
             packages: packagesToInstall,
           },
@@ -459,6 +505,7 @@ export async function installPackages({
               packageManager,
               useSocketFirewall,
               { dev, saveExact: true },
+              execution.platform,
             ),
             packages: exactPackages,
           },
@@ -471,6 +518,7 @@ export async function installPackages({
               updatePackages,
               packageManager,
               useSocketFirewall,
+              execution.platform,
             ),
             packages: updatePackages,
           },
@@ -482,7 +530,7 @@ export async function installPackages({
   const completedPackages: string[] = [];
   for (const command of commands) {
     const { succeeded, installResults, lastError } =
-      await runAddDependencyCommand(command.invocation, appPath);
+      await runAddDependencyCommand(command.invocation, execution);
     if (!succeeded && lastError) {
       throw new ExecuteAddDependencyError({
         error: lastError,
@@ -498,7 +546,7 @@ export async function installPackages({
   }
   const installResults = commandResults.join("\n");
 
-  await rebuildPromotedPnpmBuilds(appPath, promotedPackages);
+  await rebuildPromotedPnpmBuilds(execution, promotedPackages);
 
   let installResultsWithPolicyNotes = installResults;
   if (packageManager === "pnpm") {
@@ -530,14 +578,17 @@ export async function executeAddDependency({
   packages,
   message,
   appPath,
+  runtimeAppId,
 }: {
   packages: string[];
   message: Message;
   appPath: string;
+  runtimeAppId: number;
 }): Promise<ExecuteAddDependencyResult> {
   const { installResults, warningMessages } = await installPackages({
     packages,
     appPath,
+    runtimeAppId,
   });
 
   // Update the message content with the installation results

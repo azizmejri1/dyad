@@ -477,6 +477,12 @@ export async function processFullResponseActions(
           packages: dyadAddDependencyPackages,
           message: message,
           appPath,
+          // A workspace's coordination key is its runtime id.
+          runtimeAppId:
+            workspaceAppPath !== undefined &&
+            workspaceCoordinationKey !== undefined
+              ? workspaceCoordinationKey
+              : chatWithApp.app.id,
         });
         warningMessages.push(...addDependencyResult.warningMessages);
         installedOrUpdatedDependencyPackages = dyadAddDependencyPackages;

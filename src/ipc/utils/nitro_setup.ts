@@ -3,18 +3,19 @@ import path from "node:path";
 import log from "electron-log";
 
 import {
-  installPackages,
   ExecuteAddDependencyError,
+  installPackages,
 } from "@/ipc/processors/executeAddDependency";
 import { appendNitroRules, restoreAiRules } from "@/ipc/utils/ai_rules_patcher";
 import {
   addNitroToViteConfig,
+  planNitroViteConfigPatch,
   restoreViteConfig,
   ViteConfigBackup,
 } from "@/ipc/utils/vite_config_patcher";
 import { detectFrameworkType } from "@/ipc/utils/framework_utils";
 import { NITRO_START_COMMAND } from "@/lib/framework_constants";
-import { DyadError, DyadErrorKind } from "@/errors/dyad_error";
+import { DyadError, DyadErrorKind, isDyadError } from "@/errors/dyad_error";
 
 const logger = log.scope("nitro_setup");
 
@@ -143,22 +144,33 @@ export interface EnsureNitroResult {
 
 /**
  * Ensure the given Vite app has a Nitro server layer installed:
+ *   - `nitro` and `jiti` packages installed
  *   - `nitro.config.ts` at the app root (`serverDir: "./server"`)
  *   - `server/routes/api/.gitkeep` to materialize the routes directory
  *   - Nitro plugin wired into `vite.config.ts`
- *   - `nitro` and `jiti` packages installed
  *   - a `start` script naming the entry point Nitro builds
  *   - "Nitro Server Layer" section appended to `AI_RULES.md`
+ *
+ * The packages are installed before any file that imports them is written:
+ * a running Vite dev server reloads when its config changes, and would fail
+ * on a `nitro/vite` import that is not installed yet. A Vite config that
+ * cannot be patched is rejected before the install.
  *
  * Idempotent: skips file/section creation if already present. Rolls back its
  * own scratch (AI_RULES patch, nitro.config.ts, server/, vite.config.ts) if
  * anything throws. Callers can also invoke the returned `rollback` if a
  * subsequent step fails and they want to undo the Nitro setup.
+ *
+ * `runtimeAppId` is the runtime whose environment installs the packages (see
+ * `installPackages`).
  */
 export async function ensureNitroOnViteApp(
   appPath: string,
+  { runtimeAppId }: { runtimeAppId: number },
 ): Promise<EnsureNitroResult> {
-  const rulesBackup = await appendNitroRules(appPath);
+  await planNitroViteConfigPatch(appPath);
+
+  let rulesBackup: Awaited<ReturnType<typeof appendNitroRules>> | null = null;
   let nitroConfigResult: { filePath: string; wasCreated: boolean } | null =
     null;
   let serverDirCreated = false;
@@ -171,7 +183,7 @@ export async function ensureNitroOnViteApp(
 
   const rollback = async () => {
     try {
-      if (rulesBackup.wasAppended) {
+      if (rulesBackup?.wasAppended) {
         await restoreAiRules(appPath, rulesBackup.backup);
       }
       if (nitroConfigResult?.wasCreated) {
@@ -199,6 +211,13 @@ export async function ensureNitroOnViteApp(
   };
 
   try {
+    const result = await installPackages({
+      packages: NITRO_DEPENDENCIES,
+      appPath,
+      runtimeAppId,
+    });
+
+    rulesBackup = await appendNitroRules(appPath);
     nitroConfigResult = await writeNitroConfigIfMissing(appPath);
 
     try {
@@ -218,10 +237,6 @@ export async function ensureNitroOnViteApp(
 
     viteConfigBackup = await addNitroToViteConfig(appPath);
 
-    const result = await installPackages({
-      packages: NITRO_DEPENDENCIES,
-      appPath,
-    });
     // After the install, because the backup taken here is what a rollback
     // restores: taken earlier it would also revert the dependencies the
     // install just wrote, leaving package.json without nitro while
@@ -235,9 +250,6 @@ export async function ensureNitroOnViteApp(
     };
   } catch (error) {
     await rollback();
-    if (error instanceof ExecuteAddDependencyError) {
-      throw error;
-    }
     throw error;
   }
 }
@@ -252,18 +264,31 @@ export async function ensureNitroOnViteApp(
  */
 export async function ensureNitroIfVite(
   resolvedAppPath: string,
+  options: { runtimeAppId: number },
 ): Promise<EnsureNitroResult> {
   if (detectFrameworkType(resolvedAppPath) !== "vite") {
     return { warningMessages: [], files: [], rollback: async () => {} };
   }
   try {
-    return await ensureNitroOnViteApp(resolvedAppPath);
+    return await ensureNitroOnViteApp(resolvedAppPath, options);
   } catch (nitroError: unknown) {
+    // A failed install's message is only the command's exit status; its
+    // summary carries the package manager's own diagnosis.
     const message =
-      nitroError instanceof Error ? nitroError.message : String(nitroError);
+      nitroError instanceof ExecuteAddDependencyError
+        ? nitroError.displaySummary
+        : nitroError instanceof Error
+          ? nitroError.message
+          : String(nitroError);
+    const cause =
+      nitroError instanceof ExecuteAddDependencyError
+        ? nitroError.originalError
+        : nitroError;
     throw new DyadError(
       `Failed to set up Nitro server layer: ${message}`,
-      DyadErrorKind.External,
+      isDyadError(cause) && cause.kind === DyadErrorKind.Precondition
+        ? DyadErrorKind.Precondition
+        : DyadErrorKind.External,
     );
   }
 }

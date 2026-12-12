@@ -88,6 +88,12 @@ import {
   readAppResource,
   type AppOperationRequest,
 } from "@/ipc/services/app_operation_coordinator";
+import {
+  buildDockerAppImage,
+  getDockerAppContainerName,
+  getDockerAppEnvironmentArgs,
+  getDockerAppImageName,
+} from "@/ipc/utils/docker_app_environment";
 import { APP_RUN_INVOCATION_KIND } from "@/app_run/state";
 import {
   ensurePnpmAllowBuildsConfigured,
@@ -1381,7 +1387,7 @@ async function executeAppInDocker({
   invocationRef?: AppRunInvocationRef;
   ignoredBuildsSelfHealAttempted?: boolean;
 }): Promise<void> {
-  const containerName = `dyad-app-${appId}`;
+  const containerName = getDockerAppContainerName(appId);
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1423,51 +1429,7 @@ async function executeAppInDocker({
     );
   }
 
-  const dockerfilePath = path.join(appPath, "Dockerfile.dyad");
-  if (!fs.existsSync(dockerfilePath)) {
-    const dockerfileContent = `FROM node:22-alpine
-
-# Install pnpm
-RUN npm install -g pnpm
-`;
-
-    try {
-      await fs.promises.writeFile(dockerfilePath, dockerfileContent, "utf-8");
-    } catch (error) {
-      logger.error(`Failed to create Dockerfile for app ${appId}:`, error);
-      throw new DyadError(
-        `Failed to create Dockerfile: ${error}`,
-        DyadErrorKind.External,
-      );
-    }
-  }
-
-  const buildProcess = spawn(
-    "docker",
-    ["build", "-f", "Dockerfile.dyad", "-t", `dyad-app-${appId}`, "."],
-    {
-      cwd: appPath,
-      stdio: "pipe",
-    },
-  );
-
-  let buildError = "";
-  buildProcess.stderr?.on("data", (data) => {
-    buildError += data.toString();
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    buildProcess.on("close", (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`Docker build failed: ${buildError}`));
-      }
-    });
-    buildProcess.on("error", (err) => {
-      reject(new Error(`Docker build process error: ${err.message}`));
-    });
-  });
+  await buildDockerAppImage({ appPath, appId });
 
   const port = getAppPort(appId);
   const process = spawn(
@@ -1479,15 +1441,10 @@ RUN npm install -g pnpm
       containerName,
       "-p",
       `${port}:${port}`,
-      "-v",
-      `${appPath}:/app`,
-      "-v",
-      `dyad-pnpm-${appId}:/app/.pnpm-store`,
-      "-e",
-      "PNPM_STORE_PATH=/app/.pnpm-store",
-      "-w",
-      "/app",
-      `dyad-app-${appId}`,
+      // Shared with createDockerAppCommandRunner: dependency changes must see
+      // the same mounts and workdir, or pnpm rejects the store location.
+      ...getDockerAppEnvironmentArgs(appPath, appId),
+      getDockerAppImageName(appId),
       "sh",
       "-c",
       (

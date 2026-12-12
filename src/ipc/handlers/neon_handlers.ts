@@ -273,7 +273,9 @@ export function registerNeonHandlers() {
     // (DATABASE_URL, neon client, auth secrets). Add it before any Neon API
     // calls so a Nitro failure won't orphan a Neon project.
     const nitroBaseline = await readNitroSetupBaseline(appId, resolvedAppPath);
-    const nitroSetup = await ensureNitroIfVite(resolvedAppPath);
+    const nitroSetup = await ensureNitroIfVite(resolvedAppPath, {
+      runtimeAppId: appId,
+    });
     const nitroWarnings = nitroSetup.warningMessages;
     let nitroRolledBack = false;
     const rollbackNitroOnce = async () => {
@@ -785,7 +787,9 @@ export function registerNeonHandlers() {
 
       // Validate the branch choice before changing the app's files.
       nitroBaseline = await readNitroSetupBaseline(appId, resolvedAppPath);
-      nitroSetup = await ensureNitroIfVite(resolvedAppPath);
+      nitroSetup = await ensureNitroIfVite(resolvedAppPath, {
+        runtimeAppId: appId,
+      });
 
       await db
         .update(apps)
